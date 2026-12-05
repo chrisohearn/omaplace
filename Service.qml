@@ -334,6 +334,7 @@ Item {
         ? Plan.fromSession(r.snapshot, root.launchesFor(r.snapshot.windows, cfg), { run: r.run, expiry_s: cfg.settings.expiry_seconds })
         : Plan.fromScene(r.scene, r.replace ? r.scene.windows.map(function () { return { mode: "place_only" } }) : root.launchesFor(r.scene.windows, cfg),
           Object.assign(Summary.planTarget(r.scene, r.run, r.replace ? 1 : cfg.settings.expiry_seconds), { scene: r.name }), cfg.rules)
+      if (r.loginRestore || r.loginPlan) plan.login = true
       if (r.replace) plan.only_tracked = true // only the windows Lua tracks for this plan, never another of the same app
       r.planPath = root.runtimeDir + "/plan-" + r.run + ".lua"
       planFile.path = r.planPath
@@ -469,9 +470,25 @@ Item {
     let r = root.req
     if (!r || r.kind !== "open") return
     let st = Summary.parseJson(text)
-    if (!st) return
+    if (r.recovering) {
+      let result = root.loginRunResult(st, r.run)
+      if (result) { root.finish(result); return }
+      answerFile.path = root.replyPath()
+      if (root.readNow(answerFile).trim() === "omaplace:busy") {
+        if (r.loginPlan && !r.retriedBusy && root.loginRestoreRun !== "" &&
+            ((st && st.run === root.loginRestoreRun) || root.loginRunResult(st, root.loginRestoreRun))) {
+          r.firstRefusal = { run: root.loginRestoreRun, note: r.modeNote || "" }
+          if (!root.saveLoginAttempt(r, "refused")) {
+            root.finish(root.fail("failed", "cannot record the login refusal"))
+            return
+          }
+          r.recovering = false
+          r.waitForRestore = root.loginRestoreRun
+        } else { root.finish(root.fail("busy")); return }
+      }
+    }
     if (r.waitForRestore) {
-      let result = Summary.runResult(st, r.waitForRestore)
+      let result = root.loginRunResult(st, r.waitForRestore)
       if (!result) return
       r.restoreResult = result
       r.waitForRestore = ""
@@ -482,7 +499,7 @@ Item {
       root.planDesktops()
       return
     }
-    if (!r.evaluated && !r.recovering) return
+    if (!st || !r.evaluated) return
     if (st.run === r.run && root.appAttached) { root.appRun = st; root.pushModel() } // the app's progress list (D49)
     if (st.run !== r.run) { r.other = st.state === "running"; return }
     r.seen = true
@@ -537,8 +554,7 @@ Item {
       if (r.firstRefusal.note) res.first_refusal_note = r.firstRefusal.note
     }
     if (r.loginPlan && !r.restoreResult && root.loginRestoreRun !== "") {
-      let savedRestore = Summary.parseJson(root.readNow(restoreResultFile))
-      if (savedRestore) r.restoreResult = Summary.runResult(savedRestore, root.loginRestoreRun)
+      r.restoreResult = root.loginRunResult(null, root.loginRestoreRun)
     }
     if (r.loginPlan && !res.restore_result && r.restoreResult) res.restore_result = r.restoreResult
     if (r.recorded) root.saveLoginAttempt(r, "terminal", res)
@@ -730,22 +746,28 @@ Item {
     return root.readNow(loginAttemptFile) === record
   }
 
+  function loginRunResult(status, run) {
+    if (!/^r[0-9]+-[0-9]+$/.test(run)) return null
+    let result = Summary.runResult(status, run)
+    if (result) return result
+    loginStatusFile.path = root.runtimeDir + "/login-status-" + run + ".json"
+    return Summary.runResult(Summary.parseJson(root.readNow(loginStatusFile)), run)
+  }
+
   // A pending record is ambiguous unless the compositor reports this very run.
   // Resume observation only. A recorded refusal can spend the original retry,
   // within the original deadline, because the compositor confirmed no launch.
   function resumeLoginAttempt(attempt, fields) {
     if (!attempt || !/^q[0-9]+-[0-9]+$/.test(attempt.id) || !/^r[0-9]+-[0-9]+$/.test(attempt.run)) return false
-    if (attempt.phase === "terminal") return false
-    let status = Summary.parseJson(root.readNow(statusFile))
-    let result = Summary.runResult(status || {}, attempt.run)
-    if (fields.loginPlan && attempt.phase === "pending" && !attempt.retry && !result
-        && root.loginRestoreRun !== "") {
-      answerFile.path = root.runtimeDir + "/reply-" + attempt.id + ".txt"
-      if (root.readNow(answerFile).trim() === "omaplace:busy" && status && status.run === root.loginRestoreRun) {
-        attempt.phase = "refused"
-        attempt.refusal = { run: status.run, note: attempt.note || "" }
+    if (attempt.phase === "terminal") {
+      if (attempt.result) {
+        resultFile.path = root.runtimeDir + "/result-" + attempt.id + ".json"
+        resultFile.setText(Summary.answer(attempt.result) + "\n")
       }
+      return false
     }
+    let status = Summary.parseJson(root.readNow(statusFile))
+    let result = root.loginRunResult(status, attempt.run)
     let retry = attempt.phase === "refused" && !attempt.retry && attempt.refusal && fields.loginPlan
     let expires = Number.isFinite(attempt.expires) ? attempt.expires : Date.now()
     let r = Object.assign(fields, {
@@ -1603,7 +1625,7 @@ Item {
         r.originalRun = r.originalRun || r.run
         if (r.loginPlan && root.loginRestoreRun !== "" && !r.restoreResult) {
           let previous = Summary.parseJson(root.readNow(statusFile))
-          if (previous) r.restoreResult = Summary.runResult(previous, root.loginRestoreRun)
+          r.restoreResult = root.loginRunResult(previous, root.loginRestoreRun)
         }
         if (!root.saveLoginAttempt(r, "pending")) {
           root.finish(root.fail("failed", "cannot record the login attempt"))
@@ -1611,9 +1633,7 @@ Item {
         }
         r.recorded = true
       }
-      let args = [LuaLiteral.encode(r.planPath)]
-      if (r.loginPlan && root.loginRestoreRun !== "") args.push(LuaLiteral.encode(root.loginRestoreRun))
-      evalProc.command = ["hyprctl", "eval", LuaCall.wrap("open_file", args, LuaLiteral.encode(root.replyPath()))]
+      evalProc.command = ["hyprctl", "eval", LuaCall.wrap("open_file", [LuaLiteral.encode(r.planPath)], LuaLiteral.encode(root.replyPath()))]
       evalProc.running = true
     }
     onSaveFailed: root.finish(root.fail("failed", "cannot write the plan file"))
@@ -1646,7 +1666,7 @@ Item {
   FileView { id: planMovesFile; path: root.runtimeDir + "/plan-moves.json"; blockLoading: true; printErrors: false }
   FileView { id: loginFile; path: root.runtimeDir + "/login.json"; blockLoading: true; printErrors: false; watchChanges: true; onFileChanged: { root.checkLogin(); Qt.callLater(root.rearm, loginFile) } }
   FileView { id: restoreMarker; path: root.runtimeDir + "/restore-done-" + root.instance; blockLoading: true; blockWrites: true; atomicWrites: true; printErrors: false; onSaveFailed: root.writeError = "cannot write the restore marker" }
-  FileView { id: restoreResultFile; path: root.runtimeDir + "/login-restore-result.json"; blockLoading: true; printErrors: false }
+  FileView { id: loginStatusFile; blockLoading: true; printErrors: false }
   FileView { id: loginAttemptFile; blockLoading: true; blockWrites: true; atomicWrites: true; printErrors: false }
   FileView { id: markerFile; path: root.runtimeDir + "/login-done-" + root.instance; blockLoading: true; blockWrites: true; atomicWrites: true; printErrors: false; onSaveFailed: root.writeError = "cannot write the login marker" }
 }

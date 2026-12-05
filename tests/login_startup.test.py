@@ -51,6 +51,8 @@ if '.open_file(' in expr:
         ans = "busy"
     else:
         state = {"run": run, "state": "running" if (kind == "restore" and cut != "terminal") or cut == "after" else "done", "items": [{"state": "moved"}]}
+        if state["state"] != "running":
+            (rt / ("login-status-" + run + ".json")).write_text(json.dumps(state))
         (rt / "status-next").write_text(json.dumps(state))
         (rt / "status-next").replace(rt / "status.json")
     if cut in ("after", "terminal"):
@@ -228,6 +230,11 @@ def exercise(source, simulate_reload=False, restore_terminal=None, second_refusa
                         assert not marker.exists(), "the queue already drained"
                         dispatched = json.loads(status.read_text())
                         assert (dispatched["run"] != terminal["run"]) == (restart_cut != "before")
+                        attempt_path = rt / ("login-attempt-" + signature + "-example.json")
+                        original = json.loads(attempt_path.read_text())
+                        if restart_cut == "terminal":
+                            dispatched = {"run": "manual", "state": "done", "items": []}
+                            set_status(dispatched)
                         proc.kill()
                         proc.wait(timeout=3)
                         proc = subprocess.Popen([shutil.which("quickshell"), "--no-color", "-p", str(base / "shell.qml")],
@@ -241,6 +248,11 @@ def exercise(source, simulate_reload=False, restore_terminal=None, second_refusa
                         wait_for(marker.exists, 8, "restarted service to finish the login queue")
                         assert calls() == expected, calls()
                         assert json.loads(status.read_text()) == dispatched
+                        recovered = json.loads((rt / ("result-" + original["id"] + ".json")).read_text())
+                        if restart_cut == "before":
+                            assert recovered["reason"] == "ambiguous login attempt"
+                        else:
+                            assert recovered["run"] == original["run"] and recovered["state"] == "done"
                     wait_for(lambda: calls() == expected, 6 if restart_refused else 3, "queued desktop plan")
                     wait_for(lambda: (rt / ("login-done-" + signature)).exists(), 3, "completed desktop plan")
                     assert (rt / ("restore-done-" + signature)).exists()

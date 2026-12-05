@@ -346,14 +346,16 @@ local function run_status(run)
     if s.reason then item.reason = s.reason end
     items[#items + 1] = item
   end
-  return { run = run.id, state = run.state, items = items }
+  return { run = run.id, state = run.state, items = items, login = run.login or nil }
 end
 
 M.run_status = run_status
 
 local function write_status(run)
   local text = Json.encode(run_status(run))
-  if text then write_atomic("status.json", text .. "\n") end
+  if not text then return end
+  if run.login and not run.live then write_atomic("login-status-" .. run.id .. ".json", text .. "\n") end
+  write_atomic("status.json", text .. "\n")
 end
 
 local function stop_timer(run)
@@ -636,7 +638,8 @@ local function start_run(plan)
     sequential = layout ~= "floating" and M.settings.tiled_order,
   })
   local run = { id = plan.run, live = true, state = "running", book = book, info = {}, t0 = now, wall0 = os.time(),
-    pending = 0, gen = 0, layout = layout, focus_ws = main and main.ws }
+    pending = 0, gen = 0, layout = layout, focus_ws = main and main.ws,
+    login = plan.login == true and plan.run:match("^r%d+%-%d+$") ~= nil }
   -- the scene this run opens and the workspace it opens it on, bound when the run ends (auto app memory)
   if type(plan.scene) == "string" and main then
     run.scene, run.scene_ws, run.apps = plan.scene, main.ws, {}
@@ -720,7 +723,7 @@ end
 
 -- open_file(path): the same as open(plan) for a plan the service wrote to
 -- $XDG_RUNTIME_DIR/omaplace/plan-<run>.lua (`return { ... }`), because one hyprctl argument is capped at 128 kB.
-function M.open_file(path, restore_run)
+function M.open_file(path)
   local base = runtime_dir()
   if not base then return nil, "no_runtime" end
   local prefix = base .. "/plan-"
@@ -731,17 +734,6 @@ function M.open_file(path, restore_run)
   local plan, why = load_literal(path, "plan")
   if why == "no_file" then return nil, why end
   if not plan then log("plan file " .. why); return nil, "bad_plan" end
-  -- This runs in the compositor, so no restore event can replace status
-  -- between this snapshot and open(). Keep only the matching terminal run.
-  if type(restore_run) == "string" and restore_run:match("^r%d+%-%d+$") then
-    local text = read_file(base .. "/status.json")
-    -- Json.encode sorts the top-level keys: items, run, state.
-    local id, state = (text or ""):match(',"run":"(r%d+%-%d+)","state":"([a-z]+)"}%s*$')
-    if id == restore_run and (state == "done" or state == "partial"
-      or state == "failed" or state == "interrupted") then
-      write_atomic("login-restore-result.json", text)
-    end
-  end
   return M.open(plan)
 end
 
@@ -1022,7 +1014,10 @@ local function interrupt_stale(prev)
   local base = runtime_dir()
   local text = base and read_file(base .. "/status.json")
   if text and text:find('"state":"running"', 1, true) then
-    write_atomic("status.json", (text:gsub('"state":"running"', '"state":"interrupted"')))
+    local interrupted = text:gsub(',"state":"running"}%s*$', ',"state":"interrupted"}\n')
+    local id = interrupted:match(',"login":true,"run":"(r%d+%-%d+)","state":"interrupted"}%s*$')
+    if id then write_atomic("login-status-" .. id .. ".json", interrupted) end
+    write_atomic("status.json", interrupted)
     log("a scene run was interrupted by a reload")
   end
 end

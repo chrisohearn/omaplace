@@ -11,7 +11,7 @@ end
 
 -- The runtime folder is a fixture in the repo (its .gitignore keeps what the test writes out of git).
 local runtime = dir .. "/fixtures/runtime"
-local written = { "capture-q1.json", "capture-q2.json", "status.json", "status.json.tmp", "login-restore-result.json", "plan-r11.lua", "plan-bad.lua",
+local written = { "capture-q1.json", "capture-q2.json", "status.json", "status.json.tmp", "login-status-r123-456.json", "plan-r11.lua", "plan-bad.lua",
   "plan-evil.lua", "plan-num.lua", "plan-bin.lua", "plan-big.lua", "plan-loop.lua" }
 local function clean()
   for _, name in ipairs(written) do os.remove(runtime .. "/omaplace/" .. name) end
@@ -453,12 +453,10 @@ local function plan_file(name, text)
   return path
 end
 local good = plan_file("plan-r11.lua", 'return { run = "r11", target = { fp = {}, slot = 0 }, layout = "floating", windows = {} }')
-local previous = '{"items":[],"run":"r123-456","state":"partial"}\n'
-local status = assert(io.open(runtime .. "/omaplace/status.json", "w"))
-status:write(previous)
-status:close()
-eq(_G.omaplace.open_file(good, "r123-456"), "r11", "good plan file")
-eq(read("login-restore-result.json"), previous, "matching restore status survives next dispatch")
+eq(_G.omaplace.open({ run = "r123-456", login = true, windows = {} }), "r123-456", "automatic run accepted")
+local previous = read("status.json")
+eq(_G.omaplace.open_file(good), "r11", "good plan file")
+eq(read("login-status-r123-456.json"), previous, "automatic status survives a competing dispatch")
 eq(select(2, _G.omaplace.open_file(runtime .. "/omaplace/plan-none.lua")), "no_file", "missing file")
 local bad = plan_file("plan-bad.lua", "return { run = ")
 eq(select(2, _G.omaplace.open_file(bad)), "bad_plan", "syntax error")
