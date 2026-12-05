@@ -351,19 +351,10 @@ Item {
     if (c === "no_lua") { root.finish(root.fail("no_lua")); return }
     // The QML restore can time out before Lua releases its run. Only an explicit
     // rejection permits retry, and only after that login restore becomes terminal.
-    if (c === "busy" && r.loginPlan && !r.firstRefusal && root.loginRestoreRun !== "") {
-      let status = Summary.parseJson(root.readNow(statusFile))
-      if (status && status.run === root.loginRestoreRun) {
-        r.firstRefusal = { run: status.run, note: r.modeNote || "" }
-        if (!root.saveLoginAttempt(r, "refused")) {
-          root.finish(root.fail("failed", "cannot record the login refusal"))
-          return
-        }
-        r.waitForRestore = status.run
-        root.watching = true
-        root.onStatus(root.readNow(statusFile))
-        return
-      }
+    if (r.waitForRestore) return
+    if (c === "busy" && root.waitForLoginRestore(r, text)) {
+      root.onStatus(root.readNow(statusFile))
+      return
     }
     if (c !== "" && c !== "ok") { root.finish(c === "busy" ? root.fail("busy") : root.fail("failed", c)); return }
     r.luaOk = c === "ok"
@@ -474,17 +465,10 @@ Item {
       let result = root.loginRunResult(st, r.run)
       if (result) { root.finish(result); return }
       answerFile.path = root.replyPath()
-      if (root.readNow(answerFile).trim() === "omaplace:busy") {
-        if (r.loginPlan && !r.retriedBusy && root.loginRestoreRun !== "" &&
-            ((st && st.run === root.loginRestoreRun) || root.loginRunResult(st, root.loginRestoreRun))) {
-          r.firstRefusal = { run: root.loginRestoreRun, note: r.modeNote || "" }
-          if (!root.saveLoginAttempt(r, "refused")) {
-            root.finish(root.fail("failed", "cannot record the login refusal"))
-            return
-          }
-          r.recovering = false
-          r.waitForRestore = root.loginRestoreRun
-        } else { root.finish(root.fail("busy")); return }
+      let reply = root.readNow(answerFile)
+      if (LuaCall.code(reply) === "busy" && !root.waitForLoginRestore(r, reply)) {
+        root.finish(root.fail("busy"))
+        return
       }
     }
     if (r.waitForRestore) {
@@ -539,10 +523,10 @@ Item {
     let spent = []
     if (r.planPath) spent.push(r.planPath)
     if (r.refusedPlanPath) spent.push(r.refusedPlanPath)
-    if (r.retriedBusy) spent.push(root.runtimeDir + "/reply-" + r.id + "-retry.txt")
+
     if (r.kind !== "open") spent.push(root.runtimeDir + "/capture-" + r.id + ".json")
     if (r.plan) spent.push(root.runtimeDir + "/desktops-" + r.id + ".json", root.runtimeDir + "/reply-" + r.id + "-desktops.txt")
-    spent.push(root.runtimeDir + "/reply-" + r.id + ".txt")
+    if (!r.loginRestore && !r.loginPlan) spent.push(root.runtimeDir + "/reply-" + r.id + ".txt")
     if (root.lastResultPath !== "") spent.push(root.lastResultPath)
     if (spent.length > 0) Quickshell.execDetached(["rm", "-f", "--"].concat(spent))
     if (r.modeNote) res.note = r.modeNote
@@ -746,6 +730,20 @@ Item {
     return root.readNow(loginAttemptFile) === record
   }
 
+  function waitForLoginRestore(r, reply) {
+    let owner = LuaCall.busyRun(reply)
+    if (!r.loginPlan || r.firstRefusal || owner === "" || owner !== root.loginRestoreRun) return false
+    r.firstRefusal = { run: owner, note: r.modeNote || "" }
+    if (!root.saveLoginAttempt(r, "refused")) {
+      root.finish(root.fail("failed", "cannot record the login refusal"))
+      return true
+    }
+    r.recovering = false
+    r.waitForRestore = owner
+    root.watching = true
+    return true
+  }
+
   function loginRunResult(status, run) {
     if (!/^r[0-9]+-[0-9]+$/.test(run)) return null
     let result = Summary.runResult(status, run)
@@ -762,7 +760,8 @@ Item {
     if (attempt.phase === "terminal") {
       if (attempt.result) {
         resultFile.path = root.runtimeDir + "/result-" + attempt.id + ".json"
-        resultFile.setText(Summary.answer(attempt.result) + "\n")
+        let published = Summary.answer(attempt.result) + "\n"
+        if (root.readNow(resultFile) !== published) resultFile.setText(published)
       }
       return false
     }
@@ -783,7 +782,10 @@ Item {
     if ((result && !retry) || expires <= Date.now()) {
       root.req = r
       r.kind = "open"
-      root.finish(result || root.fail("failed", "ambiguous login attempt"))
+      answerFile.path = root.replyPath()
+      let reply = root.readNow(answerFile)
+      root.finish(result || (retry || LuaCall.code(reply) === "busy"
+        ? root.fail("busy") : root.fail("failed", "ambiguous login attempt")))
       return true
     }
     root.begin("open", r)
@@ -1638,7 +1640,7 @@ Item {
     }
     onSaveFailed: root.finish(root.fail("failed", "cannot write the plan file"))
   }
-  FileView { id: resultFile; blockWrites: true; atomicWrites: true; printErrors: false }
+  FileView { id: resultFile; blockLoading: true; blockWrites: true; atomicWrites: true; printErrors: false }
   // Settings window reads (WP6): each path is set right before a read and cleared after it.
   FileView { id: localStateFile; blockLoading: true; printErrors: false }
   FileView { id: countFile; blockLoading: true; printErrors: false }

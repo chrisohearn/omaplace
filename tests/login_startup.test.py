@@ -48,9 +48,10 @@ if '.open_file(' in expr:
     else:
         cut = ""
     if busy:
-        ans = "busy"
+        ans = "busy:" + ("r9-99" if cut == "other-owner" else old_status["run"])
     else:
         state = {"run": run, "state": "running" if (kind == "restore" and cut != "terminal") or cut == "after" else "done", "items": [{"state": "moved"}]}
+        assert "login = true" in plan
         if state["state"] != "running":
             (rt / ("login-status-" + run + ".json")).write_text(json.dumps(state))
         (rt / "status-next").write_text(json.dumps(state))
@@ -59,7 +60,7 @@ if '.open_file(' in expr:
         (rt / "cut").touch()
         time.sleep(10)
 Path(reply[1]).write_text("omaplace:" + ans)
-if '.open_file(' in expr and cut == "busy-reply" and ans == "busy":
+if '.open_file(' in expr and cut in ("busy-reply", "other-owner") and ans.startswith("busy:"):
     (rt / "cut").touch()
     time.sleep(10)
 '''
@@ -127,9 +128,9 @@ def exercise(source, simulate_reload=False, restore_terminal=None, second_refusa
         opens = rt / "calls"
         status = rt / "status.json"
         if restart_refused:
-            if restart_refused == "reply":
-                (rt / "pause-dispatch").write_text("desktop:busy-reply")
-            (cfg / "config.toml").write_text('restore_at_login = "auto"\nrequest_timeout_s = 7\n')
+            if restart_refused in ("reply", "other"):
+                (rt / "pause-dispatch").write_text("desktop:" + ("busy-reply" if restart_refused == "reply" else "other-owner"))
+            (cfg / "config.toml").write_text('restore_at_login = "auto"\nrequest_timeout_s = 12\n')
         if restore_cut:
             (rt / "pause-dispatch").write_text("restore:" + restore_cut)
         def calls():
@@ -203,24 +204,28 @@ def exercise(source, simulate_reload=False, restore_terminal=None, second_refusa
                     expected = ["restore started", "desktop started"]
                     terminal = {**json.loads(status.read_text()), "state": restore_terminal or "done"}
                     if restore_terminal:
-                        wait_for(lambda: calls() == ["restore started", "desktop busy"], 8 if restart_refused else 3, "refused early plan")
+                        wait_for(lambda: calls() == ["restore started", "desktop busy"], 16 if restart_refused else 3, "refused early plan")
                         if second_refusal:
                             (rt / "hold").touch()
                         expected = ["restore started", "desktop busy",
                                     "desktop busy" if second_refusal else "desktop started"]
                     if restart_refused:
                         attempt = rt / ("login-attempt-" + signature + "-example.json")
-                        if restart_refused == "reply":
+                        if restart_refused in ("reply", "other"):
                             wait_for((rt / "cut").exists, 3, "compositor busy reply")
                         else:
                             wait_for(lambda: attempt.exists() and json.loads(attempt.read_text())["phase"] == "refused",
                                      3, "durable busy refusal")
                         refused = json.loads(attempt.read_text())
-                        assert refused["phase"] == ("pending" if restart_refused == "reply" else "refused")
+                        assert refused["phase"] == ("pending" if restart_refused in ("reply", "other") else "refused")
                         proc.kill()
                         proc.wait(timeout=3)
                         proc = subprocess.Popen([shutil.which("quickshell"), "--no-color", "-p", str(base / "shell.qml")],
                                                 env=env, stdout=log, stderr=subprocess.STDOUT)
+                    if restart_refused == "other":
+                        expected = ["restore started", "desktop busy"]
+                        (rt / ("login-status-" + terminal["run"] + ".json")).write_text(json.dumps(terminal))
+                        terminal = {"run": "r9-99", "state": "done", "items": []}
                     if restart_cut:
                         (rt / "pause-dispatch").write_text("desktop:" + restart_cut)
                     set_status(terminal)
@@ -261,6 +266,10 @@ def exercise(source, simulate_reload=False, restore_terminal=None, second_refusa
                         assert json.loads(restore.read_text())["reason"] == "timeout"
                         plan = next(rt.glob("result-q2-*.json"))
                         result = json.loads(plan.read_text())
+                        if restart_refused == "other":
+                            assert result["code"] == "busy" and "first_refusal" not in result
+                            assert calls() == expected
+                            return
                         if restart_refused:
                             retried = json.loads(attempt.read_text())
                             assert retried["id"] == refused["id"]
@@ -304,3 +313,4 @@ if __name__ == "__main__":
     exercise(args.source.resolve(), restore_terminal="interrupted", second_refusal=True)
     exercise(args.source.resolve(), restore_terminal="partial", restart_refused=True)
     exercise(args.source.resolve(), restore_terminal="partial", restart_refused="reply")
+    exercise(args.source.resolve(), restore_terminal="partial", restart_refused="other")

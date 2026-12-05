@@ -29,6 +29,7 @@ test("wrap runs in Lua and the reply file holds the code (hyprctl eval prints on
     assert.equal(run(""), "omaplace:no_lua")
     assert.equal(run("omaplace = { open_file = function() return nil, 'bad_plan' end }"), "omaplace:bad_plan")
     assert.equal(run("omaplace = { open_file = function() return 'r1' end }"), "omaplace:ok")
+    assert.equal(run("omaplace = { open_file = function() return nil, 'busy', 'r2-1234' end }"), "omaplace:busy:r2-1234")
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 

@@ -692,7 +692,7 @@ end
 -- open(plan): start a run (design 5.4). Returns the run id, or nil and busy | bad_plan | no_monitor | failed.
 function M.open(plan)
   if not runtime_dir() then return nil, "no_runtime" end
-  if M.run and M.run.live then return nil, "busy" end
+  if M.run and M.run.live then return nil, "busy", M.run.id end
   local ok, id, err = pcall(start_run, plan)
   if not ok then
     log("open failed: " .. tostring(id))
@@ -1016,7 +1016,11 @@ local function interrupt_stale(prev)
   if text and text:find('"state":"running"', 1, true) then
     local interrupted = text:gsub(',"state":"running"}%s*$', ',"state":"interrupted"}\n')
     local id = interrupted:match(',"login":true,"run":"(r%d+%-%d+)","state":"interrupted"}%s*$')
-    if id then write_atomic("login-status-" .. id .. ".json", interrupted) end
+    if id then
+      local file = "login-status-" .. id .. ".json"
+      local terminal = read_file(base .. "/" .. file)
+      if terminal then interrupted = terminal else write_atomic(file, interrupted) end
+    end
     write_atomic("status.json", interrupted)
     log("a scene run was interrupted by a reload")
   end
