@@ -466,8 +466,11 @@ Item {
       if (result) { root.finish(result); return }
       answerFile.path = root.replyPath()
       let reply = root.readNow(answerFile)
-      if (LuaCall.code(reply) === "busy" && !root.waitForLoginRestore(r, reply)) {
-        root.finish(root.fail("busy"))
+      let code = LuaCall.code(reply)
+      if (code === "busy") {
+        if (!root.waitForLoginRestore(r, reply)) { root.finish(root.fail("busy")); return }
+      } else if (code !== "" && code !== "ok") {
+        root.finish(code === "no_lua" ? root.fail(code) : root.fail("failed", code))
         return
       }
     }
@@ -483,7 +486,12 @@ Item {
       root.planDesktops()
       return
     }
-    if (!st || !r.evaluated) return
+    if (!r.evaluated) return
+    if (r.loginRestore || r.loginPlan) {
+      let result = root.loginRunResult(st, r.run)
+      if (result) { root.finish(result); return }
+    }
+    if (!st) return
     if (st.run === r.run && root.appAttached) { root.appRun = st; root.pushModel() } // the app's progress list (D49)
     if (st.run !== r.run) { r.other = st.state === "running"; return }
     r.seen = true
@@ -1634,6 +1642,10 @@ Item {
           return
         }
         r.recorded = true
+        if (r.retriedBusy && Date.now() >= r.expires) {
+          root.finish(root.fail("busy"))
+          return
+        }
       }
       evalProc.command = ["hyprctl", "eval", LuaCall.wrap("open_file", [LuaLiteral.encode(r.planPath)], LuaLiteral.encode(root.replyPath()))]
       evalProc.running = true

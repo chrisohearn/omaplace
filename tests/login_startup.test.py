@@ -54,7 +54,8 @@ if '.open_file(' in expr:
         assert "login = true" in plan
         if state["state"] != "running":
             (rt / ("login-status-" + run + ".json")).write_text(json.dumps(state))
-        (rt / "status-next").write_text(json.dumps(state))
+        shared = {"run": "r9-99", "state": "done", "items": []} if cut == "overwrite" else state
+        (rt / "status-next").write_text(json.dumps(shared))
         (rt / "status-next").replace(rt / "status.json")
     if cut in ("after", "terminal"):
         (rt / "cut").touch()
@@ -83,7 +84,7 @@ def respond(server):
             request = conn.recv(4096)
             conn.sendall(b"[]" if b"monitors" in request or b"workspaces" in request else b"{}")
 
-def exercise(source, simulate_reload=False, restore_terminal=None, second_refusal=False, restart_cut=None, restore_cut=None, restart_refused=False):
+def exercise(source, simulate_reload=False, restore_terminal=None, second_refusal=False, restart_cut=None, restore_cut=None, restart_refused=False, overwrite=False):
     with tempfile.TemporaryDirectory(prefix="oml-") as directory:
         base = Path(directory)
         start = int(time.time())
@@ -226,6 +227,8 @@ def exercise(source, simulate_reload=False, restore_terminal=None, second_refusa
                         expected = ["restore started", "desktop busy"]
                         (rt / ("login-status-" + terminal["run"] + ".json")).write_text(json.dumps(terminal))
                         terminal = {"run": "r9-99", "state": "done", "items": []}
+                    if overwrite:
+                        (rt / "pause-dispatch").write_text("desktop:overwrite")
                     if restart_cut:
                         (rt / "pause-dispatch").write_text("desktop:" + restart_cut)
                     set_status(terminal)
@@ -261,6 +264,9 @@ def exercise(source, simulate_reload=False, restore_terminal=None, second_refusa
                     wait_for(lambda: calls() == expected, 6 if restart_refused else 3, "queued desktop plan")
                     wait_for(lambda: (rt / ("login-done-" + signature)).exists(), 8 if restart_refused else 3, "completed desktop plan")
                     assert (rt / ("restore-done-" + signature)).exists()
+                    if overwrite:
+                        result = json.loads(next(rt.glob("result-q2-*.json")).read_text())
+                        assert result["ok"] and result["run"] != "r9-99"
                     if restore_terminal:
                         restore = next(rt.glob("result-q1-*.json"))
                         assert json.loads(restore.read_text())["reason"] == "timeout"
@@ -314,3 +320,4 @@ if __name__ == "__main__":
     exercise(args.source.resolve(), restore_terminal="partial", restart_refused=True)
     exercise(args.source.resolve(), restore_terminal="partial", restart_refused="reply")
     exercise(args.source.resolve(), restore_terminal="partial", restart_refused="other")
+    exercise(args.source.resolve(), overwrite=True)
