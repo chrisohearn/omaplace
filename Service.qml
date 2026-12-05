@@ -690,6 +690,10 @@ Item {
     restoreAsk.running = true
   }
 
+  function loginAttemptPath(name) {
+    return root.runtimeDir + "/login-attempt-" + root.instance + "-" + name + ".json"
+  }
+
   // The next login plan, when no request runs (finish() calls this again). Each is checked again against scenes.toml.
   function nextLogin() {
     while (!root.req && root.loginQueue.length > 0) {
@@ -700,6 +704,9 @@ Item {
         restoreMarker.setText("auto\n")
         continue
       }
+      loginAttemptFile.path = root.loginAttemptPath(name)
+      // A saved attempt may already have reached the compositor, even with no reply.
+      if (root.readNow(loginAttemptFile) !== "") continue
       let scene = SceneStore.parse(root.readNow(scenesFile)).scenes[name]
       if (!scene || scene.plan !== true || scene.open_at_login !== true || scene.planError) { console.log("omaplace: login plan skipped: " + name); continue }
       root.begin("open", { name: name, scene: scene, plan: true, user: false, loginPlan: true })
@@ -1510,7 +1517,19 @@ Item {
     printErrors: false
     onSaved: {
       if (!root.req || root.req.kind !== "open" || root.req.planPath !== path) return
-      evalProc.command = ["hyprctl", "eval", LuaCall.wrap("open_file", [LuaLiteral.encode(root.req.planPath)], LuaLiteral.encode(root.replyPath()))]
+      let r = root.req
+      if (r.loginPlan) {
+        loginAttemptFile.path = root.loginAttemptPath(r.name)
+        let attempt = JSON.stringify({ request: r.id, run: r.run, retry: r.retriedBusy === true }) + "\n"
+        // Commit the identity before starting hyprctl. Only a correlated busy response
+        // permits a second dispatch in this service; a restart never assumes rejection.
+        loginAttemptFile.setText(attempt)
+        if (root.readNow(loginAttemptFile) !== attempt) {
+          root.finish(root.fail("failed", "cannot record the login attempt"))
+          return
+        }
+      }
+      evalProc.command = ["hyprctl", "eval", LuaCall.wrap("open_file", [LuaLiteral.encode(r.planPath)], LuaLiteral.encode(root.replyPath()))]
       evalProc.running = true
     }
     onSaveFailed: root.finish(root.fail("failed", "cannot write the plan file"))
@@ -1543,5 +1562,6 @@ Item {
   FileView { id: planMovesFile; path: root.runtimeDir + "/plan-moves.json"; blockLoading: true; printErrors: false }
   FileView { id: loginFile; path: root.runtimeDir + "/login.json"; blockLoading: true; printErrors: false; watchChanges: true; onFileChanged: { root.checkLogin(); Qt.callLater(root.rearm, loginFile) } }
   FileView { id: restoreMarker; path: root.runtimeDir + "/restore-done-" + root.instance; blockLoading: true; blockWrites: true; atomicWrites: true; printErrors: false; onSaveFailed: root.writeError = "cannot write the restore marker" }
+  FileView { id: loginAttemptFile; blockLoading: true; blockWrites: true; atomicWrites: true; printErrors: false }
   FileView { id: markerFile; path: root.runtimeDir + "/login-done-" + root.instance; blockLoading: true; blockWrites: true; atomicWrites: true; printErrors: false; onSaveFailed: root.writeError = "cannot write the login marker" }
 }

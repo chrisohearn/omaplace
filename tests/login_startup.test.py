@@ -16,7 +16,7 @@ import threading
 import time
 
 FAKE_HYPRCTL = r'''#!/usr/bin/env python3
-import json, os, re, sys
+import json, os, re, sys, time
 from pathlib import Path
 rt = Path(os.environ["XDG_RUNTIME_DIR"]) / "omaplace"
 if sys.argv[1] == "workspacerules":
@@ -37,12 +37,25 @@ if '.open_file(' in expr:
     busy = (rt / "hold").exists() or (kind == "desktop" and old_status.get("state") == "running")
     with (rt / "calls").open("a") as f:
         print(kind, "busy" if busy else "started", file=f)
+    pause = rt / "pause-dispatch"
+    if kind == "desktop" and pause.exists():
+        cut = pause.read_text()
+        pause.unlink()
+        if cut == "before":
+            (rt / "cut").touch()
+            time.sleep(10)
+            raise SystemExit
+    else:
+        cut = ""
     if busy:
         ans = "busy"
     else:
         state = {"run": run, "state": "running" if kind == "restore" else "done", "items": [{"state": "moved"}]}
         (rt / "status-next").write_text(json.dumps(state))
         (rt / "status-next").replace(rt / "status.json")
+    if cut == "after":
+        (rt / "cut").touch()
+        time.sleep(10)
 Path(reply[1]).write_text("omaplace:" + ans)
 '''
 
@@ -64,7 +77,7 @@ def respond(server):
             request = conn.recv(4096)
             conn.sendall(b"[]" if b"monitors" in request or b"workspaces" in request else b"{}")
 
-def exercise(source, simulate_reload=False, restore_terminal=None, second_refusal=False):
+def exercise(source, simulate_reload=False, restore_terminal=None, second_refusal=False, restart_cut=None):
     with tempfile.TemporaryDirectory(prefix="oml-") as directory:
         base = Path(directory)
         start = int(time.time())
@@ -156,7 +169,22 @@ def exercise(source, simulate_reload=False, restore_terminal=None, second_refusa
                             (rt / "hold").touch()
                         expected = ["restore started", "desktop busy",
                                     "desktop busy" if second_refusal else "desktop started"]
+                    if restart_cut:
+                        (rt / "pause-dispatch").write_text(restart_cut)
                     set_status(terminal)
+                    if restart_cut:
+                        wait_for(lambda: (rt / "cut").exists(), 3, "dispatch interruption")
+                        marker = rt / ("login-done-" + signature)
+                        assert not marker.exists(), "the queue already drained"
+                        dispatched = json.loads(status.read_text())
+                        assert (dispatched["run"] != terminal["run"]) == (restart_cut == "after")
+                        proc.kill()
+                        proc.wait(timeout=3)
+                        proc = subprocess.Popen([shutil.which("quickshell"), "--no-color", "-p", str(base / "shell.qml")],
+                                                env=env, stdout=log, stderr=subprocess.STDOUT)
+                        wait_for(marker.exists, 8, "restarted service to finish the login queue")
+                        assert calls() == expected, calls()
+                        assert json.loads(status.read_text()) == dispatched
                     wait_for(lambda: calls() == expected, 3, "queued desktop plan")
                     wait_for(lambda: (rt / ("login-done-" + signature)).exists(), 3, "completed desktop plan")
                     assert (rt / ("restore-done-" + signature)).exists()
@@ -193,6 +221,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--source", type=Path, default=Path(__file__).resolve().parents[1])
     args = parser.parse_args()
+    exercise(args.source.resolve(), restart_cut="after")
+    exercise(args.source.resolve(), restart_cut="before")
     exercise(args.source.resolve(), simulate_reload=True)
     exercise(args.source.resolve())
     exercise(args.source.resolve(), restore_terminal="partial")
