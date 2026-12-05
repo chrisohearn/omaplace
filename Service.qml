@@ -82,6 +82,7 @@ Item {
   property var notices: []
   property bool noticeBusy: false
   property var loginQueue: []
+  property string loginRestoreRun: ""
   // Login work in flight in this service. The markers are written only once that work is done: the shell can rebuild
   // its plugins right after login (seen live 2026-11-22, 0.5 s after start), and a marker written first would leave the
   // new service copy with nothing to do.
@@ -343,6 +344,18 @@ Item {
     if (!r) return
     let c = LuaCall.code(text)
     if (c === "no_lua") { root.finish(root.fail("no_lua")); return }
+    // The QML restore can time out before Lua releases its run. Only an explicit
+    // rejection permits retry, and only after that login restore becomes terminal.
+    if (c === "busy" && r.loginPlan && !r.firstRefusal && root.loginRestoreRun !== "") {
+      let status = Summary.parseJson(root.readNow(statusFile))
+      if (status && status.run === root.loginRestoreRun) {
+        r.firstRefusal = { run: status.run, note: r.modeNote || "" }
+        r.waitForRestore = status.run
+        root.watching = true
+        root.onStatus(root.readNow(statusFile))
+        return
+      }
+    }
     if (c !== "" && c !== "ok") { root.finish(c === "busy" ? root.fail("busy") : root.fail("failed", c)); return }
     r.luaOk = c === "ok"
     if (r.kind === "open") {
@@ -355,7 +368,10 @@ Item {
     }
   }
 
-  function replyPath() { return root.runtimeDir + "/reply-" + root.req.id + ".txt" }
+  function replyPath() {
+    let r = root.req
+    return root.runtimeDir + "/reply-" + r.id + (r.retriedBusy ? "-retry" : "") + ".txt"
+  }
 
   function readReply() {
     if (!root.req) return
@@ -443,9 +459,22 @@ Item {
   property var appRun: null
   function onStatus(text) {
     let r = root.req
-    if (!r || r.kind !== "open" || !r.evaluated) return
+    if (!r || r.kind !== "open") return
     let st = Summary.parseJson(text)
     if (!st) return
+    if (r.waitForRestore) {
+      let result = Summary.runResult(st, r.waitForRestore)
+      if (!result) return
+      r.restoreResult = result
+      r.waitForRestore = ""
+      r.retriedBusy = true
+      r.refusedPlanPath = r.planPath
+      r.modeNote = ""
+      root.watching = false
+      root.planDesktops()
+      return
+    }
+    if (!r.evaluated) return
     if (st.run === r.run && root.appAttached) { root.appRun = st; root.pushModel() } // the app's progress list (D49)
     if (st.run !== r.run) { r.other = st.state === "running"; return }
     r.seen = true
@@ -467,7 +496,10 @@ Item {
   function finish(res) {
     let r = root.req
     if (!r) return
-    if (r.loginRestore) restoreMarker.setText("auto\n")
+    if (r.loginRestore) {
+      root.loginRestoreRun = r.run || ""
+      restoreMarker.setText("auto\n")
+    }
     deadline.stop()
     luaCheck.stop()
     root.watching = false
@@ -481,14 +513,24 @@ Item {
     // Spent files of this request (plans hold launch arguments) and the previous result. Paths come from our own ids.
     let spent = []
     if (r.planPath) spent.push(r.planPath)
+    if (r.refusedPlanPath) spent.push(r.refusedPlanPath)
+    if (r.retriedBusy) spent.push(root.runtimeDir + "/reply-" + r.id + "-retry.txt")
     if (r.kind !== "open") spent.push(root.runtimeDir + "/capture-" + r.id + ".json")
     if (r.plan) spent.push(root.runtimeDir + "/desktops-" + r.id + ".json", root.runtimeDir + "/reply-" + r.id + "-desktops.txt")
     spent.push(root.runtimeDir + "/reply-" + r.id + ".txt")
     if (root.lastResultPath !== "") spent.push(root.lastResultPath)
     if (spent.length > 0) Quickshell.execDetached(["rm", "-f", "--"].concat(spent))
     if (r.modeNote) res.note = r.modeNote
+    if (r.firstRefusal) {
+      res.first_refusal = "busy"
+      res.restore_run = r.firstRefusal.run
+      res.retried_after_restore = r.retriedBusy === true
+      if (r.restoreResult) res.restore_result = r.restoreResult
+      if (r.firstRefusal.note) res.first_refusal_note = r.firstRefusal.note
+    }
     resultFile.path = root.runtimeDir + "/result-" + r.id + ".json"
-    root.lastResultPath = resultFile.path
+    // Keep login results for passive diagnosis until the runtime directory expires.
+    root.lastResultPath = r.loginRestore || r.loginPlan ? "" : resultFile.path
     resultFile.setText(Summary.answer(res) + "\n")
     // a re-place after "Update plan" that ran is not news (the CLI already said "plan updated"); one that failed is
     if (r.kind === "open" && (!r.replace || !res.state)) {
@@ -660,7 +702,7 @@ Item {
       }
       let scene = SceneStore.parse(root.readNow(scenesFile)).scenes[name]
       if (!scene || scene.plan !== true || scene.open_at_login !== true || scene.planError) { console.log("omaplace: login plan skipped: " + name); continue }
-      root.begin("open", { name: name, scene: scene, plan: true, user: false })
+      root.begin("open", { name: name, scene: scene, plan: true, user: false, loginPlan: true })
       return
     }
     if (!root.req && root.loginQueue.length === 0 && root.loginBusy) { markerFile.setText("done\n"); root.loginBusy = false }

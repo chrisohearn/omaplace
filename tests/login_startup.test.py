@@ -33,7 +33,8 @@ if '.open_file(' in expr:
     plan = Path(re.search(r'\.open_file\("([^"]+)"', expr)[1]).read_text()
     run = re.search(r'run\s*=\s*"([^"]+)"', plan)[1]
     kind = "restore" if 'kind = "session"' in plan else "desktop"
-    busy = (rt / "hold").exists()
+    old_status = json.loads((rt / "status.json").read_text()) if (rt / "status.json").exists() else {}
+    busy = (rt / "hold").exists() or (kind == "desktop" and old_status.get("state") == "running")
     with (rt / "calls").open("a") as f:
         print(kind, "busy" if busy else "started", file=f)
     if busy:
@@ -63,7 +64,7 @@ def respond(server):
             request = conn.recv(4096)
             conn.sendall(b"[]" if b"monitors" in request or b"workspaces" in request else b"{}")
 
-def exercise(source, simulate_reload):
+def exercise(source, simulate_reload=False, restore_terminal=None, second_refusal=False):
     with tempfile.TemporaryDirectory(prefix="oml-") as directory:
         base = Path(directory)
         start = int(time.time())
@@ -80,9 +81,11 @@ def exercise(source, simulate_reload):
         state = home / ".local/state/omaplace"
         cfg.mkdir(parents=True)
         state.mkdir(parents=True)
-        (cfg / "config.toml").write_text('restore_at_login = "auto"\n')
+        timeout = "request_timeout_s = 2\n" if restore_terminal else ""
+        (cfg / "config.toml").write_text('restore_at_login = "auto"\n' + timeout)
+        layout = "scrolling" if restore_terminal else "full"
         (cfg / "scenes.toml").write_text(
-            '[scene.example]\nplan = true\nlayout = "full"\nopen_at_login = true\nhome_slot = 1\n'
+            f'[scene.example]\nplan = true\nlayout = "{layout}"\nopen_at_login = true\nhome_slot = 1\n'
             '[scene.example.window.1]\nclass = "org.example.Editor"\nzone = 1\nrect = "0 0 1 1"\n'
         )
         (state / "sessions.json").write_text(json.dumps([{"instance": previous, "saved_at": start - 60}]))
@@ -145,11 +148,35 @@ def exercise(source, simulate_reload):
                     wait_for(lambda: status.exists(), 4, "session restore to start")
                     assert calls() == ["restore started"], calls()
                     assert not (runtime / "notices").exists(), "a run was reported complete early"
-                    set_status({**json.loads(status.read_text()), "state": "done"})
-                    wait_for(lambda: calls() == ["restore started", "desktop started"], 3, "queued desktop plan")
+                    expected = ["restore started", "desktop started"]
+                    terminal = {**json.loads(status.read_text()), "state": restore_terminal or "done"}
+                    if restore_terminal:
+                        wait_for(lambda: calls() == ["restore started", "desktop busy"], 3, "refused early plan")
+                        if second_refusal:
+                            (rt / "hold").touch()
+                        expected = ["restore started", "desktop busy",
+                                    "desktop busy" if second_refusal else "desktop started"]
+                    set_status(terminal)
+                    wait_for(lambda: calls() == expected, 3, "queued desktop plan")
                     wait_for(lambda: (rt / ("login-done-" + signature)).exists(), 3, "completed desktop plan")
                     assert (rt / ("restore-done-" + signature)).exists()
-                    print(f"{'reload during startup' if simulate_reload else 'quiet startup'}: restored once, then opened the desktop once")
+                    if restore_terminal:
+                        restore = next(rt.glob("result-q1-*.json"))
+                        assert json.loads(restore.read_text())["reason"] == "timeout"
+                        plan = next(rt.glob("result-q2-*.json"))
+                        result = json.loads(plan.read_text())
+                        assert result["first_refusal"] == "busy"
+                        assert result["restore_run"] == terminal["run"]
+                        assert result["restore_result"]["state"] == restore_terminal
+                        assert result["retried_after_restore"] is True
+                        assert result["first_refusal_note"] == "mode not switched: the plan's desktop is not there"
+                        assert result["ok"] == (not second_refusal)
+                        assert result["note"] == "mode not switched: the plan's desktop is not there"
+                    # A repeated login request for this instance cannot replay accepted launches.
+                    (rt / "login.json").write_text(json.dumps({"instance": signature, "plans": ["example"]}))
+                    time.sleep(0.3)
+                    assert calls() == expected, calls()
+                    print(f"login handoff: {restore_terminal or 'normal'}, expected calls: {expected}")
                 except BaseException:
                     log.seek(0)
                     print(log.read(), end="")
@@ -167,4 +194,6 @@ if __name__ == "__main__":
     parser.add_argument("--source", type=Path, default=Path(__file__).resolve().parents[1])
     args = parser.parse_args()
     exercise(args.source.resolve(), simulate_reload=True)
-    exercise(args.source.resolve(), simulate_reload=False)
+    exercise(args.source.resolve())
+    exercise(args.source.resolve(), restore_terminal="partial")
+    exercise(args.source.resolve(), restore_terminal="interrupted", second_refusal=True)
