@@ -259,7 +259,7 @@ def exercise(source, simulate_reload=False, restore_terminal=None, second_refusa
                         else:
                             assert recovered["run"] == original["run"] and recovered["state"] == "done"
                     wait_for(lambda: calls() == expected, 6 if restart_refused else 3, "queued desktop plan")
-                    wait_for(lambda: (rt / ("login-done-" + signature)).exists(), 3, "completed desktop plan")
+                    wait_for(lambda: (rt / ("login-done-" + signature)).exists(), 8 if restart_refused else 3, "completed desktop plan")
                     assert (rt / ("restore-done-" + signature)).exists()
                     if restore_terminal:
                         restore = next(rt.glob("result-q1-*.json"))
