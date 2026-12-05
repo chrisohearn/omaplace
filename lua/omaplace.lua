@@ -346,14 +346,16 @@ local function run_status(run)
     if s.reason then item.reason = s.reason end
     items[#items + 1] = item
   end
-  return { run = run.id, state = run.state, items = items }
+  return { run = run.id, state = run.state, items = items, login = run.login or nil }
 end
 
 M.run_status = run_status
 
 local function write_status(run)
   local text = Json.encode(run_status(run))
-  if text then write_atomic("status.json", text .. "\n") end
+  if not text then return end
+  if run.login and not run.live then write_atomic("login-status-" .. run.id .. ".json", text .. "\n") end
+  write_atomic("status.json", text .. "\n")
 end
 
 local function stop_timer(run)
@@ -636,7 +638,8 @@ local function start_run(plan)
     sequential = layout ~= "floating" and M.settings.tiled_order,
   })
   local run = { id = plan.run, live = true, state = "running", book = book, info = {}, t0 = now, wall0 = os.time(),
-    pending = 0, gen = 0, layout = layout, focus_ws = main and main.ws }
+    pending = 0, gen = 0, layout = layout, focus_ws = main and main.ws,
+    login = plan.login == true and plan.run:match("^r%d+%-%d+$") ~= nil }
   -- the scene this run opens and the workspace it opens it on, bound when the run ends (auto app memory)
   if type(plan.scene) == "string" and main then
     run.scene, run.scene_ws, run.apps = plan.scene, main.ws, {}
@@ -689,7 +692,7 @@ end
 -- open(plan): start a run (design 5.4). Returns the run id, or nil and busy | bad_plan | no_monitor | failed.
 function M.open(plan)
   if not runtime_dir() then return nil, "no_runtime" end
-  if M.run and M.run.live then return nil, "busy" end
+  if M.run and M.run.live then return nil, "busy", M.run.id end
   local ok, id, err = pcall(start_run, plan)
   if not ok then
     log("open failed: " .. tostring(id))
@@ -1011,7 +1014,14 @@ local function interrupt_stale(prev)
   local base = runtime_dir()
   local text = base and read_file(base .. "/status.json")
   if text and text:find('"state":"running"', 1, true) then
-    write_atomic("status.json", (text:gsub('"state":"running"', '"state":"interrupted"')))
+    local interrupted = text:gsub(',"state":"running"}%s*$', ',"state":"interrupted"}\n')
+    local id = interrupted:match(',"login":true,"run":"(r%d+%-%d+)","state":"interrupted"}%s*$')
+    if id then
+      local file = "login-status-" .. id .. ".json"
+      local terminal = read_file(base .. "/" .. file)
+      if terminal then interrupted = terminal else write_atomic(file, interrupted) end
+    end
+    write_atomic("status.json", interrupted)
     log("a scene run was interrupted by a reload")
   end
 end

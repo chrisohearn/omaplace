@@ -13,7 +13,8 @@ function wrap(method, args, replyPath) {
   if (typeof replyPath !== "string" || replyPath === "") throw new Error("LuaCall: reply path needed")
   return "(function() local o = rawget(_G, \"omaplace\"); local a; " +
     "if type(o) ~= \"table\" then a = \"omaplace:no_lua\" else " +
-    "local r, e = o." + method + "(" + (args || []).join(", ") + "); a = r and \"omaplace:ok\" or (\"omaplace:\" .. tostring(e)) end; " +
+    "local r, e, owner = o." + method + "(" + (args || []).join(", ") + "); a = r and \"omaplace:ok\" or (\"omaplace:\" .. tostring(e)); " +
+    "if e == \"busy\" and type(owner) == \"string\" and owner:match(\"^r%d+%-%d+$\") then a = a .. \":\" .. owner end end; " +
     "local f = io.open(" + replyPath + ", \"w\"); if f then f:write(a); f:close() end end)()"
 }
 
@@ -23,4 +24,10 @@ function code(output) {
   const m = /omaplace:([a-z_]+)/.exec(String(output || ""))
   if (!m) return ""
   return CODES.indexOf(m[1]) === -1 ? "failed" : m[1]
+}
+
+// Only the compositor's reply binds a rejection to the restore that owned the engine.
+function busyRun(output) {
+  const match = /^omaplace:busy:(r[0-9]+-[0-9]+)$/.exec(String(output || "").trim())
+  return match ? match[1] : ""
 }
