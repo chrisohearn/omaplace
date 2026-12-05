@@ -240,13 +240,17 @@ Item {
     root.rescanScenes() // so a run of a hand-made first scenes.toml is tracked by its plan
     root.counter++
     let r = fields || {}
-    r.id = "q" + root.counter + "-" + Date.now()
+    r.id = r.id || ("q" + root.counter + "-" + Date.now())
     r.kind = kind
     root.req = r
     // half a second inside the CLI's own limit, so the CLI reads our timeout result instead of giving up first
-    deadline.interval = Math.max(500, root.config().settings.request_timeout_s * 1000 - 500)
+    r.expires = r.expires || (Date.now() + Math.max(500, root.config().settings.request_timeout_s * 1000 - 500))
+    deadline.interval = Math.max(1, r.expires - Date.now())
     deadline.restart()
-    if (root.dirsReady) root.step()
+    if (r.recovering || r.waitForRestore) {
+      root.watching = true
+      root.onStatus(root.readNow(statusFile))
+    } else if (root.dirsReady) root.step()
     else mkdirProc.running = true
     return Summary.answer({ ok: true, pending: true, req: r.id })
   }
@@ -269,7 +273,7 @@ Item {
   }
 
   // Restore (design 6.5): one session plan; Lua sends each window to its own monitor and desktop. The rest of the flow is open's.
-  function startRestore(gen) {
+  function startRestore(gen, automatic) {
     if (root.req) return Summary.answer(root.fail("busy"))
     try {
       let current = Summary.instanceName(Quickshell.env("HYPRLAND_INSTANCE_SIGNATURE") || "")
@@ -279,7 +283,7 @@ Item {
       sessionFile.path = root.stateDir + "/session-" + instance + ".json"
       let snap = Summary.parseJson(root.readNow(sessionFile))
       if (!snap || !Array.isArray(snap.windows) || snap.windows.length === 0) return Summary.answer(root.fail("not_found", "that session has no windows"))
-      return root.begin("open", { name: "last session", snapshot: snap })
+      return root.begin("open", { name: "last session", snapshot: snap, loginRestore: automatic === true })
     } catch (e) { return Summary.answer(root.fail("failed", String(e.message || e))) }
   }
 
@@ -350,6 +354,10 @@ Item {
       let status = Summary.parseJson(root.readNow(statusFile))
       if (status && status.run === root.loginRestoreRun) {
         r.firstRefusal = { run: status.run, note: r.modeNote || "" }
+        if (!root.saveLoginAttempt(r, "refused")) {
+          root.finish(root.fail("failed", "cannot record the login refusal"))
+          return
+        }
         r.waitForRestore = status.run
         root.watching = true
         root.onStatus(root.readNow(statusFile))
@@ -474,7 +482,7 @@ Item {
       root.planDesktops()
       return
     }
-    if (!r.evaluated) return
+    if (!r.evaluated && !r.recovering) return
     if (st.run === r.run && root.appAttached) { root.appRun = st; root.pushModel() } // the app's progress list (D49)
     if (st.run !== r.run) { r.other = st.state === "running"; return }
     r.seen = true
@@ -497,7 +505,7 @@ Item {
     let r = root.req
     if (!r) return
     if (r.loginRestore) {
-      root.loginRestoreRun = r.run || ""
+      root.loginRestoreRun = r.run || root.loginRestoreRun
       restoreMarker.setText("auto\n")
     }
     deadline.stop()
@@ -528,6 +536,8 @@ Item {
       if (r.restoreResult) res.restore_result = r.restoreResult
       if (r.firstRefusal.note) res.first_refusal_note = r.firstRefusal.note
     }
+    if (r.loginPlan && !res.restore_result && r.restoreResult) res.restore_result = r.restoreResult
+    if (r.recorded) root.saveLoginAttempt(r, "terminal", res)
     resultFile.path = root.runtimeDir + "/result-" + r.id + ".json"
     // Keep login results for passive diagnosis until the runtime directory expires.
     root.lastResultPath = r.loginRestore || r.loginPlan ? "" : resultFile.path
@@ -671,7 +681,16 @@ Item {
   // "auto" queues the restore first, so login plans opened after it keep their own desktops.
   function checkRestore() {
     if (!root.dirsReady || !/^[A-Za-z0-9_]{1,128}$/.test(root.instance)) return
-    if (root.restoreBusy || root.readNow(restoreMarker) !== "") return
+    if (root.restoreBusy) return
+    let saved = root.readLoginAttempt("")
+    if (saved !== "") {
+      root.restoreBusy = true
+      let attempt = Summary.parseJson(saved)
+      if (attempt) root.loginRestoreRun = attempt.run || ""
+      root.resumeLoginAttempt(attempt, { name: "last session", loginRestore: true })
+      return
+    }
+    if (root.readNow(restoreMarker) !== "") return
     let mode = ""
     try { mode = root.config().settings.restore_at_login } catch (e) { return }
     let d = Summary.loginRestore(mode, root.instance, Math.floor(Date.now() / 1000), Summary.parseJson(root.readNow(sessionsFile)))
@@ -690,8 +709,50 @@ Item {
     restoreAsk.running = true
   }
 
-  function loginAttemptPath(name) {
-    return root.runtimeDir + "/login-attempt-" + root.instance + "-" + name + ".json"
+  function readLoginAttempt(name) {
+    loginAttemptFile.path = root.runtimeDir + "/login-attempt-" + root.instance + "-" + name + ".json"
+    return root.readNow(loginAttemptFile)
+  }
+
+  function saveLoginAttempt(r, phase, result) {
+    root.readLoginAttempt(r.loginRestore ? "" : r.name)
+    let record = JSON.stringify({
+      id: r.id, run: r.run, originalRun: r.originalRun || r.run, expires: r.expires,
+      phase: phase, retry: r.retriedBusy === true, refusal: r.firstRefusal, note: r.modeNote,
+      result: result
+    }) + "\n"
+    loginAttemptFile.setText(record)
+    return root.readNow(loginAttemptFile) === record
+  }
+
+  // A pending record is ambiguous unless the compositor reports this very run.
+  // Resume observation only. A recorded refusal can spend the original retry,
+  // within the original deadline, because the compositor confirmed no launch.
+  function resumeLoginAttempt(attempt, fields) {
+    if (!attempt || !/^q[0-9]+-[0-9]+$/.test(attempt.id) || !/^r[0-9]+-[0-9]+$/.test(attempt.run)) return false
+    if (attempt.phase === "terminal") return false
+    let status = Summary.parseJson(root.readNow(statusFile))
+    let result = Summary.runResult(status || {}, attempt.run)
+    let retry = attempt.phase === "refused" && !attempt.retry && attempt.refusal && fields.loginPlan
+    let expires = Number.isFinite(attempt.expires) ? attempt.expires : Date.now()
+    let r = Object.assign(fields, {
+      id: attempt.id, run: attempt.run, originalRun: attempt.originalRun || attempt.run,
+      expires: expires, recorded: true, retriedBusy: attempt.retry === true,
+      firstRefusal: attempt.refusal, modeNote: attempt.note || "",
+      recovering: !retry, waitForRestore: retry ? attempt.refusal.run : ""
+    })
+    if (result && !retry) {
+      root.req = r
+      r.kind = "open"
+      root.finish(result)
+      return true
+    }
+    if (expires > Date.now()) {
+      root.begin("open", r)
+      return true
+    }
+    root.saveLoginAttempt(r, "terminal", root.fail("failed", "ambiguous login attempt"))
+    return false
   }
 
   // The next login plan, when no request runs (finish() calls this again). Each is checked again against scenes.toml.
@@ -699,17 +760,20 @@ Item {
     while (!root.req && root.loginQueue.length > 0) {
       let name = root.loginQueue.shift()
       if (typeof name === "object") { // the restore of D26: its marker once it has run (finish), or now when it cannot
-        root.startRestore("")
-        if (root.req) { root.req.loginRestore = true; return }
+        root.startRestore("", true)
+        if (root.req) return
         restoreMarker.setText("auto\n")
         continue
       }
-      loginAttemptFile.path = root.loginAttemptPath(name)
-      // A saved attempt may already have reached the compositor, even with no reply.
-      if (root.readNow(loginAttemptFile) !== "") continue
+      let saved = root.readLoginAttempt(name)
       let scene = SceneStore.parse(root.readNow(scenesFile)).scenes[name]
       if (!scene || scene.plan !== true || scene.open_at_login !== true || scene.planError) { console.log("omaplace: login plan skipped: " + name); continue }
-      root.begin("open", { name: name, scene: scene, plan: true, user: false, loginPlan: true })
+      let fields = { name: name, scene: scene, plan: true, user: false, loginPlan: true }
+      if (saved !== "") {
+        if (root.resumeLoginAttempt(Summary.parseJson(saved), fields)) return
+        continue
+      }
+      root.begin("open", fields)
       return
     }
     if (!root.req && root.loginQueue.length === 0 && root.loginBusy) { markerFile.setText("done\n"); root.loginBusy = false }
@@ -1518,16 +1582,17 @@ Item {
     onSaved: {
       if (!root.req || root.req.kind !== "open" || root.req.planPath !== path) return
       let r = root.req
-      if (r.loginPlan) {
-        loginAttemptFile.path = root.loginAttemptPath(r.name)
-        let attempt = JSON.stringify({ request: r.id, run: r.run, retry: r.retriedBusy === true }) + "\n"
-        // Commit the identity before starting hyprctl. Only a correlated busy response
-        // permits a second dispatch in this service; a restart never assumes rejection.
-        loginAttemptFile.setText(attempt)
-        if (root.readNow(loginAttemptFile) !== attempt) {
+      if (r.loginRestore || r.loginPlan) {
+        r.originalRun = r.originalRun || r.run
+        if (r.loginPlan && root.loginRestoreRun !== "" && !r.restoreResult) {
+          let previous = Summary.parseJson(root.readNow(statusFile))
+          if (previous) r.restoreResult = Summary.runResult(previous, root.loginRestoreRun)
+        }
+        if (!root.saveLoginAttempt(r, "pending")) {
           root.finish(root.fail("failed", "cannot record the login attempt"))
           return
         }
+        r.recorded = true
       }
       evalProc.command = ["hyprctl", "eval", LuaCall.wrap("open_file", [LuaLiteral.encode(r.planPath)], LuaLiteral.encode(root.replyPath()))]
       evalProc.running = true
